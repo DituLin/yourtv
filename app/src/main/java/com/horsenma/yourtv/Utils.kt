@@ -164,6 +164,7 @@ object Utils {
     fun getUrls(url: String): List<String> {
         return if (url.startsWith("https://raw.githubusercontent.com") || url.startsWith("https://github.com")) {
             listOf(
+                "https://github.horsenma.top/",
                 "https://github.moeyy.xyz/",
                 "https://mirror.ghproxy.com/",
                 "https://gh-proxy.llyke.com/",
@@ -174,7 +175,6 @@ object Utils {
                 "https://ghproxy.com/",
                 "https://github.moeyy.cn/",
                 "https://ghfast.top/",
-                "https://github.horsenma.top/",
                 "https://ghp.ci/",
                 "https://ghproxy.net/",
                 "https://ghproxy.click/",

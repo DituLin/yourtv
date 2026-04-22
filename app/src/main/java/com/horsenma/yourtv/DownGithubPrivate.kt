@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Base64
 import android.util.Log
 import com.google.gson.JsonObject
+import com.horsenma.yourtv.Utils.getUrls
 import com.horsenma.yourtv.data.Global.gson
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -78,7 +79,7 @@ object DownGithubPrivate {
                     } else {
                         val githubUrl = "https://raw.githubusercontent.com/horsenmail/yourtv/main/$url"
                         Log.d(TAG, "Falling back to GitHub URL: $githubUrl")
-                        return@withContext downloadFile(context, listOf(githubUrl), useProxy = proxyInfo != null)
+                        return@withContext downloadFile(context, getUrls(githubUrl), useProxy = proxyInfo != null)
                     }
                 }
                 val (repo, branch, filePath) = parseGitHubUrl(url)
@@ -95,7 +96,7 @@ object DownGithubPrivate {
                         return@withContext Result.failure(IOException("Failed to fetch download URL"))
                     }
                 } else {
-                    return@withContext downloadFile(context, listOf(url), useProxy = proxyInfo != null)
+                    return@withContext downloadFile(context, getUrls(url), useProxy = proxyInfo != null)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Download failed for $url: ${e.javaClass.simpleName} - ${e.message}", e)

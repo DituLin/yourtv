@@ -2,6 +2,7 @@ package com.horsenma.yourtv
 
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.Uri
 import android.util.Log
 import androidx.core.net.toFile
@@ -418,8 +419,8 @@ class MainViewModel : ViewModel() {
             return
         }
 
-        //val filename = if (id.isNotBlank()) id else url.substringAfterLast("/").takeIf { it.isNotBlank() } ?: "source_${url.hashCode()}.txt"
-        val rawFilename = url.substringAfterLast("/").takeIf { it.isNotBlank() }?.substringBeforeLast(".") ?: "source_${url.hashCode()}"
+        val rawFilename = url.substringAfterLast("/").takeIf { it.isNotBlank() }?.substringBeforeLast(".")
+            ?: "source_${url.hashCode()}"
         val filename = "$rawFilename.txt"
         val prefs = context.getSharedPreferences("SourceCache", Context.MODE_PRIVATE)
         val cacheKey = "cache_$filename"
@@ -427,11 +428,9 @@ class MainViewModel : ViewModel() {
         val urlKey = "url_$filename"
         val cachedContent = prefs.getString(cacheKey, null)
         val cacheTime = prefs.getLong(cacheTimeKey, 0)
-        val cacheDuration = 24 * 60 * 60 * 1000
         val cacheCodeFile = File(appDirectory, "cache_$filename")
         val MAX_CACHE_FILES = 10
 
-        // 检查缓存文件数量并清理
         val cacheKeys = prefs.all.keys.filter { it.startsWith("cache_") && !it.startsWith("cache_time_") }
         if (cacheKeys.size >= MAX_CACHE_FILES) {
             val timeKeys = prefs.all.entries
@@ -448,7 +447,7 @@ class MainViewModel : ViewModel() {
                     oldestCacheFile.delete()
                     Log.d(TAG, "Deleted oldest cache file: cache_$oldestFilename")
                 }
-                viewModelScope.launch(Dispatchers.IO) {
+                withContext(Dispatchers.IO) {
                     with(prefs.edit()) {
                         remove(oldestCacheKey)
                         remove(oldestTimeKey)
@@ -460,82 +459,141 @@ class MainViewModel : ViewModel() {
             }
         }
 
-        // 检查缓存，并更新时间戳
-        if (!forceDownload && cachedContent != null && cacheCodeFile.exists() ) {
+        suspend fun parseCachedNow(content: String) {
+            val contentToParse = withContext(Dispatchers.IO) {
+                normalizeSourceContent(content)
+            }
+            withContext(Dispatchers.Main) {
+                tryStr2Channels(contentToParse, cacheCodeFile, if (skipHistory) "" else url, id)
+                _channelsOk.value = true
+            }
+        }
+
+        suspend fun downloadAndCache(showErrors: Boolean) {
+            Log.d(TAG, "importFromUrl: Download filename=$filename")
+            Log.d(TAG, "importFromUrl: Download url=$url")
+            val result = withContext(Dispatchers.IO) {
+                DownGithubPrivate.download(context, url, id)
+            }
+            when {
+                result.isSuccess -> {
+                    val content = result.getOrNull() ?: ""
+                    if (content.isEmpty()) {
+                        Log.w(TAG, "importFromUrl: Downloaded empty content for url=$url")
+                        if (showErrors) R.string.sources_download_error.showToast()
+                        return
+                    }
+
+                    val isHex = isHexSource(content)
+                    val normalizedContent = withContext(Dispatchers.IO) {
+                        normalizeSourceContent(content)
+                    }
+                    val contentToCache = withContext(Dispatchers.IO) {
+                        if (isHex) content.trim().replace(Regex("[\\r\\n\\s]+"), "")
+                        else SourceEncoder.encodeJsonSource(normalizedContent)
+                    }
+                    val fetchedAt = System.currentTimeMillis()
+                    withContext(Dispatchers.IO) {
+                        try {
+                            cacheCodeFile.writeText(contentToCache)
+                            with(prefs.edit()) {
+                                putString(cacheKey, contentToCache)
+                                putLong(cacheTimeKey, fetchedAt)
+                                putString(urlKey, url)
+                                putString("active_source", filename)
+                                storeSourceSnapshotMetadata(this, filename, url, normalizedContent, fetchedAt)
+                                apply()
+                            }
+                            Log.d(TAG, "importFromUrl: Wrote cache_$filename for filename=$filename, content length=${contentToCache.length}")
+                        } catch (e: Exception) {
+                            Log.e(TAG, "importFromUrl: Failed to write cache_$filename: ${e.message}")
+                        }
+                    }
+                    withContext(Dispatchers.Main) {
+                        tryStr2Channels(normalizedContent, cacheCodeFile, if (skipHistory) "" else url, id)
+                        SP.lastDownloadTime = fetchedAt
+                        Log.d(TAG, "importFromUrl: Cached content for filename=$filename, isHex=$isHex")
+                        _channelsOk.value = true
+                    }
+                }
+                result.isFailure -> {
+                    Log.e(TAG, "importFromUrl: Download failed for url=$url: ${result.exceptionOrNull()?.message}")
+                    if (showErrors) R.string.sources_download_error.showToast()
+                }
+            }
+        }
+
+        if (cachedContent != null && cacheCodeFile.exists()) {
             Log.d(TAG, "importFromUrl: Using cached content for filename=$filename, cacheTime=$cacheTime")
-            viewModelScope.launch(Dispatchers.IO) {
+            parseCachedNow(cachedContent)
+            withContext(Dispatchers.IO) {
                 with(prefs.edit()) {
-                    putLong("cache_time_$filename", System.currentTimeMillis())
                     putString("active_source", filename)
                     apply()
                 }
             }
-            // 在主线程解析频道列表，确保 LiveData 操作安全
-            viewModelScope.launch(Dispatchers.Main) {
-                val isHex = cachedContent.trim().matches(Regex("^[0-9a-fA-F]+$"))
-                val contentToParse = if (isHex) {
-                    withContext(Dispatchers.IO) { // 解码操作在 IO 线程
-                        SourceDecoder.decodeHexSource(cachedContent) ?: cachedContent
-                    }
-                } else {
-                    cachedContent
+            if (forceDownload || isCacheExpired(cacheTime)) {
+                Log.d(TAG, "importFromUrl: Cache expired or forced, refreshing in background for filename=$filename")
+                viewModelScope.launch {
+                    downloadAndCache(showErrors = forceDownload)
                 }
-                tryStr2Channels(contentToParse, cacheCodeFile, if (skipHistory) "" else url, id)
-                _channelsOk.value = true
             }
             return
         }
 
-        // 下载
-        Log.d(TAG, "importFromUrl: Download filename=$filename")
-        Log.d(TAG, "importFromUrl: Download url=$url")
-        val result = withContext(Dispatchers.IO) {
-            DownGithubPrivate.download(context, url, id)
+        downloadAndCache(showErrors = true)
+    }
+
+    private fun isCacheExpired(cacheTime: Long): Boolean {
+        return cacheTime <= 0L || System.currentTimeMillis() - cacheTime >= SOURCE_CACHE_DURATION_MS
+    }
+
+    private fun isHexSource(content: String): Boolean {
+        return content.trim().matches(Regex("^[0-9a-fA-F]+$"))
+    }
+
+    private fun normalizeSourceContent(content: String): String {
+        return if (isHexSource(content)) {
+            SourceDecoder.decodeHexSource(content) ?: content
+        } else {
+            content.replace("\r\n", "\n").replace("\r", "\n")
         }
-        when {
-            result.isSuccess -> {
-                val content = result.getOrNull() ?: ""
-                if (content.isEmpty()) {
-                    Log.w(TAG, "importFromUrl: Downloaded empty content for url=$url")
-                    R.string.sources_download_error.showToast()
-                    return
-                }
-                val isHex = content.trim().matches(Regex("^[0-9a-fA-F]+$"))
-                val normalizedContent = if (isHex) {
-                    SourceDecoder.decodeHexSource(content) ?: content
-                } else {
-                    content.replace("\r\n", "\n").replace("\r", "\n")
-                }
-                val contentToCache = if (isHex) content else SourceEncoder.encodeJsonSource(normalizedContent)
-                withContext(Dispatchers.IO) {
-                    try {
-                        cacheCodeFile.writeText(contentToCache)
-                        Log.d(TAG, "importFromUrl: Wrote cache_$filename for filename=$filename, content length=${contentToCache.length}")
-                    } catch (e: Exception) {
-                        Log.e(TAG, "importFromUrl: Failed to write cache_$filename: ${e.message}")
-                    }
-                }
-                withContext(Dispatchers.Main) {
-                    tryStr2Channels(normalizedContent, cacheCodeFile, if (skipHistory) "" else url, id)
-                    SP.lastDownloadTime = System.currentTimeMillis()
-                    viewModelScope.launch(Dispatchers.IO) {
-                        with(prefs.edit()) {
-                            putString(cacheKey, contentToCache)
-                            putLong(cacheTimeKey, System.currentTimeMillis())
-                            putString(urlKey, url)
-                            putString("active_source", filename)
-                            apply()
-                        }
-                    }
-                    Log.d(TAG, "importFromUrl: Cached content for filename=$filename, isHex=$isHex")
-                    _channelsOk.value = true
-                }
-            }
-            result.isFailure -> {
-                Log.e(TAG, "importFromUrl: Download failed for url=$url: ${result.exceptionOrNull()?.message}")
-                R.string.sources_download_error.showToast()
-            }
+    }
+
+    private fun storeSourceSnapshotMetadata(
+        editor: SharedPreferences.Editor,
+        filename: String,
+        url: String,
+        normalizedContent: String,
+        fetchedAt: Long
+    ) {
+        editor.putString("meta_provider_$filename", sourceProvider(url))
+        editor.putLong("meta_fetched_at_$filename", fetchedAt)
+        editor.putInt("meta_endpoint_count_$filename", countSourceEndpoints(normalizedContent))
+        editor.putInt("meta_parser_version_$filename", SOURCE_PARSER_VERSION)
+    }
+
+    private fun sourceProvider(url: String): String {
+        return try {
+            Uri.parse(url).host ?: url.substringBefore("/")
+        } catch (_: Exception) {
+            url.substringBefore("/")
         }
+    }
+
+    private fun countSourceEndpoints(content: String): Int {
+        return content.lineSequence()
+            .map { it.trim() }
+            .count { line ->
+                line.isNotEmpty() &&
+                        !line.startsWith("#") &&
+                        (line.startsWith("http://") ||
+                                line.startsWith("https://") ||
+                                line.startsWith("rtmp://") ||
+                                line.startsWith("rtsp://") ||
+                                line.startsWith("rtp://") ||
+                                line.startsWith("webview://"))
+            }
     }
 
     fun reset(context: Context) {
@@ -1072,7 +1130,6 @@ class MainViewModel : ViewModel() {
         val cacheTime = prefs.getLong(cacheTimeKey, 0L)
         val cacheFile = File(context.filesDir, "cache_$filename")
         val url = prefs.getString("url_$filename", "") ?: ""
-        val cacheDuration = 24 * 60 * 60 * 1000L
 
         if (filename == "default_channels.txt" || filename == "webchannelsiniptv.txt") {
             val resourceId = if (filename == "default_channels.txt") R.raw.channels else R.raw.webchannelsiniptv
@@ -1094,24 +1151,27 @@ class MainViewModel : ViewModel() {
             return
         }
 
-        if (cachedContent != null && cacheFile.exists() && System.currentTimeMillis() - cacheTime < cacheDuration) {
-            Log.d(TAG, "loadActiveSource: Loading active source $filename")
-            viewModelScope.launch(Dispatchers.IO) {
-                with(prefs.edit()) {
-                    putLong(cacheTimeKey, System.currentTimeMillis())
-                    apply()
+        if (cachedContent != null && cacheFile.exists()) {
+            val cacheExpired = isCacheExpired(cacheTime)
+            Log.d(TAG, "loadActiveSource: Loading active source $filename, cacheExpired=$cacheExpired")
+            if (!cacheExpired) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    with(prefs.edit()) {
+                        putLong(cacheTimeKey, System.currentTimeMillis())
+                        apply()
+                    }
                 }
             }
-            viewModelScope.launch(Dispatchers.IO) { // 合并到 IO 线程
-                val isHex = cachedContent.trim().matches(Regex("^[0-9a-fA-F]+$"))
-                val contentToParse = if (isHex) {
-                    SourceDecoder.decodeHexSource(cachedContent) ?: cachedContent // 已由内部 IO 线程处理
-                } else {
-                    cachedContent
-                }
+            viewModelScope.launch(Dispatchers.IO) {
+                val contentToParse = normalizeSourceContent(cachedContent)
                 withContext(Dispatchers.Main) {
                     tryStr2Channels(contentToParse, cacheFile, "", filename)
                     _channelsOk.value = true
+                }
+            }
+            if (cacheExpired && url.isNotBlank()) {
+                viewModelScope.launch {
+                    importFromUrl(url, skipHistory = true, forceDownload = true)
                 }
             }
         }
@@ -1156,6 +1216,8 @@ class MainViewModel : ViewModel() {
         private const val TAG = "MainViewModel"
         const val CACHE_FILE_NAME = "codechannels.txt"
         const val CACHE_EPG = "epg.xml"
+        const val SOURCE_CACHE_DURATION_MS = 24 * 60 * 60 * 1000L
+        const val SOURCE_PARSER_VERSION = 1
         val DEFAULT_CHANNELS_FILE = R.raw.channels
         val DEFAULT_WEBCHANNELS_FILE = R.raw.webchannelsiniptv
     }

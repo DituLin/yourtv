@@ -22,6 +22,7 @@ data class TV(
     @SerializedName("logo") @SerialName("logo") val logo: String = "",
     @SerializedName("image") @SerialName("image") val image: String? = null,
     @SerializedName("uris") @SerialName("uris") var uris: List<String> = emptyList(),
+    @SerializedName("endpoints") @SerialName("endpoints") val endpoints: List<StreamEndpoint> = emptyList(),
     @SerializedName("videoIndex") @SerialName("videoIndex") var videoIndex: Int = 0,
     @SerializedName("headers") @SerialName("headers") val headers: Map<String, String>? = emptyMap(),
     @SerializedName("group") @SerialName("group") val group: String = "",
