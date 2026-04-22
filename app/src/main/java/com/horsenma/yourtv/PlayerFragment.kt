@@ -354,10 +354,10 @@ class PlayerFragment : Fragment() {
                     Log.d(TAG, "${tv.tv.title} is playing")
 
                 } else {
+                    // 不立即标记停止，等待 checkPlaybackRunnable 检测
+                    // 避免短暂缓冲导致误判
                     isStable = false
-                    playbackStartTime = 0L // 重置计时
-                    lastStopTime = System.currentTimeMillis() // 记录停止时间
-                    Log.i(TAG, "${tv.tv.title} 播放停止")
+                    Log.d(TAG, "${tv.tv.title} playback paused/buffering (not marking as stopped)")
                 }
             }
 
@@ -741,10 +741,13 @@ class PlayerFragment : Fragment() {
                 }
                 PlayerType.IPTV -> {
                     player?.let {
-                        (it.isPlaying == true && it.playbackState == Player.STATE_READY && it.playWhenReady == true).also { playing ->
-                            if (!playing && lastStopTime == 0L) {
+                        // 放宽判断条件：只要 playWhenReady 为 true 且不是错误状态，就认为在播放
+                        val isActuallyPlaying = it.playWhenReady && it.playbackState != Player.STATE_IDLE && it.playbackState != Player.STATE_ENDED
+                        isActuallyPlaying.also { playing ->
+                            // 只有在 IDLE 状态才标记停止（真正停止）
+                            if (!playing && lastStopTime == 0L && it.playbackState == Player.STATE_IDLE) {
                                 lastStopTime = System.currentTimeMillis()
-                                Log.d(TAG, "IPTV playback stopped, marking lastStopTime=$lastStopTime")
+                                Log.d(TAG, "IPTV playback stopped (IDLE state), marking lastStopTime=$lastStopTime")
                             }
                         }
                     } ?: false

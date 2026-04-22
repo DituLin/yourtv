@@ -230,8 +230,8 @@ class TVListAdapter(
                 }
                 Log.d(TAG, "ListAdapter: Focused on position $position")
             } else {
-                Log.w(TAG, "ListAdapter: ViewHolder not found for position $position, retrying")
-                recyclerView.postDelayed({ toPosition(position) }, 50)
+                Log.w(TAG, "ListAdapter: ViewHolder not found for position $position, max retries reached")
+                // 不再无限重试，避免阻塞主线程
             }
         }
         recyclerView.post(focusRunnable!!)
